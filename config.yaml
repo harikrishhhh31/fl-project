@@ -1,0 +1,11 @@
+lookback: 14
+horizon: 7
+lstm_units: 48
+dense_units: 32
+dropout: 0.2
+batch_size: 32
+epochs: 100
+learning_rate: 0.001
+train_split: 0.70
+val_split: 0.15
+data_dir: "data/raw"
