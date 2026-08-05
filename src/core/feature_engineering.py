@@ -14,19 +14,22 @@ def build_features(
     df: pd.DataFrame, 
     meter_col: str = "meter", 
     date_col: str = "Date", 
-    target_col: str = "t_kWh"
+    target_col: str = "t_kWh",
+    max_gap_days: int = 7
 ) -> pd.DataFrame:
     """
     Cleans and engineers features from raw smart meter load profiles per meter.
+    Detects gaps in raw dates longer than max_gap_days and tags imputed rows.
 
     Parameters:
         df: Input DataFrame with at least columns for meter, Date, and t_kWh.
         meter_col: Name of the column identifying unique smart meters.
         date_col: Name of the column identifying dates.
         target_col: Name of the target load column (t_kWh).
+        max_gap_days: Maximum threshold of consecutive missing days before flagging as long gap imputation.
 
     Returns:
-        A combined DataFrame across all meters with engineered features,
+        A combined DataFrame across all meters with engineered features and is_imputed column,
         sorted by meter then Date.
     """
     if df.empty:
@@ -43,6 +46,22 @@ def build_features(
         group = group.copy()
         group = group.sort_values(by=date_col)
 
+        # 0. Detect long gaps in original pre-reindex dates (> max_gap_days)
+        obs_dates = group[date_col].drop_duplicates().sort_values().reset_index(drop=True)
+        date_diffs = obs_dates.diff().dt.days
+
+        long_gaps = []
+        for i in range(1, len(obs_dates)):
+            gap_len = date_diffs.iloc[i]
+            if gap_len > max_gap_days:
+                prev_d = obs_dates.iloc[i - 1]
+                curr_d = obs_dates.iloc[i]
+                long_gaps.append((prev_d, curr_d, gap_len))
+                print(
+                    f"Meter {meter_id}: Detected long gap of {gap_len} days "
+                    f"between {prev_d.strftime('%Y-%m-%d')} and {curr_d.strftime('%Y-%m-%d')}"
+                )
+
         # 1. Reindex each meter's rows to a complete daily calendar range (min to max date for that meter)
         min_date = group[date_col].min()
         max_date = group[date_col].max()
@@ -54,6 +73,12 @@ def build_features(
 
         # Fill the meter column back for the reindexed daily dates
         group[meter_col] = meter_id
+
+        # Flag is_imputed: True for any date falling inside a long gap (> max_gap_days), False otherwise
+        group["is_imputed"] = False
+        for prev_d, curr_d, _ in long_gaps:
+            gap_mask = (group.index > prev_d) & (group.index < curr_d)
+            group.loc[gap_mask, "is_imputed"] = True
 
         # Fill missing t_kWh with ffill() then linear interpolate()
         group[target_col] = group[target_col].ffill().interpolate(method="linear")
@@ -176,7 +201,22 @@ if __name__ == "__main__":
         with open(os.path.join(processed_dir, "meter_id_mapping.json"), "w") as f_out:
             json.dump(meter_to_idx, f_out, indent=4)
             
+        br_rows = final_df[final_df["meter"].str.startswith("BR")]
+        mh_rows = final_df[final_df["meter"].str.startswith("MH")]
+        
+        br_imputed_count = br_rows["is_imputed"].sum()
+        mh_imputed_count = mh_rows["is_imputed"].sum()
+        
+        print("\n" + "=" * 75)
+        print(" SUMMARY OF LONG GAPS AND IMPUTED ROWS BY CITY (> 7 DAYS) ".center(75, "="))
+        print(f"{'City':<20} | {'Meters Count':<15} | {'Total Rows':<15} | {'Imputed Rows (is_imputed=True)':<30}")
+        print("-" * 75)
+        print(f"{'Bareilly (BR)':<20} | {br_rows['meter'].nunique():<15} | {len(br_rows):<15} | {br_imputed_count:<30}")
+        print(f"{'Mathura (MH)':<20} | {mh_rows['meter'].nunique():<15} | {len(mh_rows):<15} | {mh_imputed_count:<30}")
+        print("=" * 75 + "\n")
+        
         print(f"Number of unique meters found: {len(sorted_meters)}")
+        print(f"Updated Dataframe Columns ({len(final_df.columns)} columns): {list(final_df.columns)}")
         print(f"Final combined feature dataframe shape after changes: {final_df.shape}")
         print(f"Saving concatenated features of shape {final_df.shape} to {out_path}")
         final_df.to_parquet(out_path, index=False)

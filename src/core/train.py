@@ -23,8 +23,8 @@ from typing import List, Tuple, Dict
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-from src.dataset import scale_features, create_sequences, SmartMeterDataset
-from src.model import LSTMForecaster
+from src.core.dataset import scale_features, create_sequences, SmartMeterDataset
+from src.core.model import LSTMForecaster
 
 def run_training() -> None:
     # 1. Load config.yaml
@@ -58,7 +58,7 @@ def run_training() -> None:
     logger.info(f"Loading preprocessed features from: {features_path}")
     df_features = pd.read_parquet(features_path)
     
-    # Define columns
+    # Define columns (10 continuous features + meter_idx at index -1)
     feature_cols = [
         "t_kWh", "day_of_week", "month", "is_weekend", "day_of_year",
         "lag_1", "lag_7", "lag_14", "rolling_7", "rolling_30", "meter_idx"
@@ -70,9 +70,10 @@ def run_training() -> None:
     df_scaled, scalers = scale_features(df_features, feature_cols, target_col)
     
     # Save scalers to models directory for inference/evaluation
-    os.makedirs("models", exist_ok=True)
-    joblib.dump(scalers, os.path.join("models", "scalers.joblib"))
-    logger.info("Saved fitted scalers to models/scalers.joblib")
+    models_dir = os.path.join("models", "core")
+    os.makedirs(models_dir, exist_ok=True)
+    joblib.dump(scalers, os.path.join(models_dir, "scalers.joblib"))
+    logger.info("Saved fitted scalers to models/core/scalers.joblib")
     
     # 3. Chronological split (not random) train/val/test per meter
     logger.info("Performing chronological train/val/test split...")
@@ -251,22 +252,46 @@ def run_training() -> None:
         inverse_preds[i] = target_scaler.inverse_transform(test_preds[i].reshape(-1, 1)).flatten()
         inverse_trues[i] = target_scaler.inverse_transform(test_y[i].reshape(-1, 1)).flatten()
         
-    # Compute metrics
-    mae = np.mean(np.abs(inverse_trues - inverse_preds))
-    rmse = np.sqrt(np.mean((inverse_trues - inverse_preds) ** 2))
+    # Compute 3-way metrics breakdown (Combined, Bareilly, Mathura)
+    all_indices = list(range(len(test_meters)))
+    br_indices = [i for i, m in enumerate(test_meters) if str(m).startswith("BR")]
+    mh_indices = [i for i, m in enumerate(test_meters) if str(m).startswith("MH")]
+
+    def compute_group_metrics(indices, group_name=""):
+        if not indices:
+            return 0.0, 0.0, 0.0, 0
+        t = inverse_trues[indices]
+        p = inverse_preds[indices]
+        mae = float(np.mean(np.abs(t - p)))
+        rmse = float(np.sqrt(np.mean((t - p) ** 2)))
+        
+        valid_mape_mask = np.abs(t) >= 0.1
+        excluded_count = int(np.sum(~valid_mape_mask))
+        if np.sum(valid_mape_mask) > 0:
+            mape = float(np.mean(np.abs((t[valid_mape_mask] - p[valid_mape_mask]) / t[valid_mape_mask])) * 100)
+        else:
+            mape = 0.0
+            
+        logger.info(f"Group '{group_name:<15}': Excluded {excluded_count:<6} rows from MAPE (actual < 0.1 kWh)")
+        return mae, rmse, mape, excluded_count
+
+    mae_comb, rmse_comb, mape_comb, _ = compute_group_metrics(all_indices, "Combined")
+    mae_br, rmse_br, mape_br, _ = compute_group_metrics(br_indices, "Bareilly (BR)")
+    mae_mh, rmse_mh, mape_mh, _ = compute_group_metrics(mh_indices, "Mathura (MH)")
     
-    epsilon = 1e-5
-    mape = np.mean(np.abs((inverse_trues - inverse_preds) / (inverse_trues + epsilon))) * 100
+    mae = mae_comb
+    rmse = rmse_comb
+    mape = mape_comb
     
     # 8. Save best model state_dict
-    models_dir = "models"
+    models_dir = os.path.join("models", "core")
     os.makedirs(models_dir, exist_ok=True)
     model_save_path = os.path.join(models_dir, "centralized_lstm.pt")
     torch.save(model.state_dict(), model_save_path)
     logger.info(f"Saved best model weights to: {model_save_path}")
     
     # 9. Save loss curve plot
-    results_dir = "results"
+    results_dir = os.path.join("results", "core")
     os.makedirs(results_dir, exist_ok=True)
     plot_save_path = os.path.join(results_dir, "centralized_loss_curve.png")
     
@@ -350,12 +375,16 @@ def run_training() -> None:
     logger.info(f"Saved predictions vs actuals comparison plot to: {comparison_plot_path}")
     
     # 10. Print final metrics
-    print("\n" + "=" * 50)
-    print(" CENTRALIZED LSTM TEST PERFORMANCE ".center(50, "="))
-    print(f"Test MAE:  {mae:.4f}")
-    print(f"Test RMSE: {rmse:.4f}")
-    print(f"Test MAPE: {mape:.4f}%")
-    print("=" * 50 + "\n")
+    print("\n" + "=" * 80)
+    print(" CENTRALIZED WEEKLY FORECASTING FINAL SUMMARY (14in / 7out) ".center(80, "="))
+    print("-" * 80)
+    print("THREE-WAY PERFORMANCE BREAKDOWN:")
+    print(f"{'Group':<20} | {'MAE (kWh)':<15} | {'RMSE (kWh)':<15} | {'MAPE (%)':<15}")
+    print("-" * 80)
+    print(f"{'Combined':<20} | {mae_comb:<15.4f} | {rmse_comb:<15.4f} | {mape_comb:<15.2f}%")
+    print(f"{'Bareilly (BR)':<20} | {mae_br:<15.4f} | {rmse_br:<15.4f} | {mape_br:<15.2f}%")
+    print(f"{'Mathura (MH)':<20} | {mae_mh:<15.4f} | {rmse_mh:<15.4f} | {mape_mh:<15.2f}%")
+    print("=" * 80 + "\n")
 
 if __name__ == "__main__":
     run_training()

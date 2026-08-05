@@ -19,8 +19,8 @@ import torch.nn as nn
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 
-from src.dataset import create_sequences, scale_features
-from src.model import LSTMForecaster
+from src.core.dataset import create_sequences, scale_features
+from src.core.model import LSTMForecaster
 
 def evaluate_week3():
     # 1. Parse command-line arguments
@@ -80,7 +80,7 @@ def evaluate_week3():
             )
 
     # 4. Load trained model state and per-meter MinMaxScaler dictionary
-    scalers_path = os.path.join("models", "scalers.joblib")
+    scalers_path = os.path.join("models", "core", "scalers.joblib")
     if not os.path.exists(scalers_path):
         raise FileNotFoundError(
             f"Fitted scalers not found at: {scalers_path}. "
@@ -100,7 +100,7 @@ def evaluate_week3():
         embedding_dim=8
     ).to(device)
 
-    model_path = os.path.join("models", "centralized_lstm.pt")
+    model_path = os.path.join("models", "core", "centralized_lstm.pt")
     if not os.path.exists(model_path):
         raise FileNotFoundError(f"Model checkpoint not found at: {model_path}. Please run train.py first.")
     
@@ -227,7 +227,7 @@ def evaluate_week3():
     plt.legend()
     plt.grid(True, linestyle=":")
 
-    results_dir = "results"
+    results_dir = os.path.join("results", "core")
     os.makedirs(results_dir, exist_ok=True)
     plot_save_path = os.path.join(results_dir, f"week3_forecast_{meter_id}.png")
     

@@ -70,11 +70,12 @@ def create_sequences(
     target_col: str, 
     lookback: int, 
     horizon: int, 
-    meter_col: str = "meter"
+    meter_col: str = "meter",
+    exclude_imputed: bool = False
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Groups the DataFrame by meter, and generates sliding window sequences for features and targets.
-    Windows do not cross meter boundaries.
+    Windows do not cross meter boundaries. Optionally filters out windows containing long-gap imputed targets.
 
     Parameters:
         df: Scaled DataFrame containing the smart meter records.
@@ -83,6 +84,7 @@ def create_sequences(
         lookback: Input window size (number of previous time steps).
         horizon: Forecasting horizon size (number of future steps to predict).
         meter_col: Name of the meter column identifying unique meters.
+        exclude_imputed: If True, skips windows whose horizon target portion contains any is_imputed=True row.
 
     Returns:
         X: Feature array of shape (n_samples, lookback, n_features).
@@ -91,8 +93,11 @@ def create_sequences(
     X_list: List[np.ndarray] = []
     y_list: List[np.ndarray] = []
 
+    total_dropped = 0
+    dropped_per_meter: Dict[str, int] = {}
+
     # Process each meter group separately
-    for _, group in df.groupby(meter_col):
+    for meter_id, group in df.groupby(meter_col):
         group = group.sort_values(by="Date")
         n_rows = len(group)
         
@@ -102,11 +107,34 @@ def create_sequences(
 
         feat_values = group[feature_cols].values
         target_values = group[target_col].values
+        
+        if "is_imputed" in group.columns:
+            imputed_values = group["is_imputed"].values.astype(bool)
+        else:
+            imputed_values = np.zeros(n_rows, dtype=bool)
+
+        meter_dropped = 0
 
         # Build sliding windows
         for i in range(n_rows - lookback - horizon + 1):
+            target_imputed = imputed_values[i + lookback : i + lookback + horizon]
+            if exclude_imputed and np.any(target_imputed):
+                meter_dropped += 1
+                continue
+
             X_list.append(feat_values[i : i + lookback])
             y_list.append(target_values[i + lookback : i + lookback + horizon])
+
+        if meter_dropped > 0:
+            dropped_per_meter[str(meter_id)] = meter_dropped
+            total_dropped += meter_dropped
+
+    if exclude_imputed and total_dropped > 0:
+        print(f"Total window sequences dropped due to long-gap imputation (exclude_imputed=True): {total_dropped}")
+        if dropped_per_meter:
+            print("Dropped window count breakdown per meter:")
+            for m_id, count in dropped_per_meter.items():
+                print(f"  - Meter {m_id}: {count} dropped")
 
     if not X_list:
         return np.empty((0, lookback, len(feature_cols))), np.empty((0, horizon))

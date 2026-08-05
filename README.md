@@ -41,13 +41,13 @@ pip install -r requirements.txt
 ### Step 2: Feature Engineering
 Execute the feature engineering script to clean the data, apply IQR clipping, perform daily reindexing, build rolling metrics, and construct temporal features:
 ```bash
-python -m src.feature_engineering
+python -m src.core.feature_engineering
 ```
 
 ### Step 3: Run Centralized LSTM Training
 Train the baseline centralized model locally with early stopping:
 ```bash
-python -m src.train
+python -m src.core.train
 ```
 
 ### Step 4: Run Federated Learning (Simulation)
@@ -69,6 +69,27 @@ Once you execute the scripts, the outputs will be located in the following direc
 | Output Artifact | Location | Description |
 |---|---|---|
 | **Engineered Dataset** | `data/processed/features.parquet` | Preprocessed, interpolated, and cleaned feature dataset. |
-| **Model Weights** | `models/centralized_lstm.pt` | Saved state dictionary containing the best trained weights of the centralized model. |
-| **Training History** | `results/centralized_loss_curve.png` | Plot of Train vs. Validation MSE loss curves over the training epochs. |
+| **Model Weights** | `models/core/centralized_lstm.pt` | Saved state dictionary containing the best trained weights of the centralized model. |
+| **Training History** | `results/core/centralized_loss_curve.png` | Plot of Train vs. Validation MSE loss curves over the training epochs. |
 | **Performance Metrics** | Terminal Output | Print logs displaying the final test **MAE**, **RMSE**, and **MAPE** after target inverse scaling. |
+
+---
+
+## 5. Experimental Results & Mitigation Attempts
+
+The following mitigation strategies were evaluated to address prediction over-smoothing and variance under-tracking in the 30-day seasonal forecast:
+
+1. **Meter Entity Embeddings (`nn.Embedding`)**:
+   - *Status*: **Kept (Active Pipeline)**.
+   - *Outcome*: Successfully provides client identity context, allowing a unified multi-meter LSTM to customize predictions per smart meter.
+2. **Learning Rate Optimization (`learning_rate=0.0005`)**:
+   - *Status*: **Kept (Active for Seasonal)**.
+   - *Outcome*: Solved validation loss divergence caused by seasonal train/validation distribution shifts, allowing validation loss to decrease past Epoch 1.
+3. **Rolling Standard Deviation Volatility Features (`rolling_std_7`, `rolling_std_30`)**:
+   - *Status*: **Reverted (No Meaningful Improvement)**.
+   - *Outcome*: Evaluated rolling variance features to inform the model of local load volatility; resulted in negligible metric changes and was reverted to maintain a clean 11-feature baseline.
+4. **Delta / Deviation-Target Reframing (`target_delta = t_kWh - rolling_30`)**:
+   - *Status*: **Archived (`src/archive/forecast_seasonal_delta.py`)**.
+   - *Outcome*: Reframed the prediction target to forecast deviations from the 30-day rolling baseline. Concluded as an isolated experiment without changing the production pipeline.
+
+**Conclusion**: The observed prediction smoothing across long horizons is a structural property of direct multi-step MSE-trained forecasting on non-stationary smart meter data, rather than a fixable feature engineering or target framing issue.
