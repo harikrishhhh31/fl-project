@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 from src.core.dataset import scale_features, SmartMeterDataset
 from src.core.model import LSTMForecaster
+from src.core.anomaly_inference import flag_prediction_anomalies, print_anomaly_summary
 
 def create_seasonal_sequences(
     df: pd.DataFrame, 
@@ -467,16 +468,34 @@ def run_seasonal_forecasting():
     colors_actual = ["#2ca02c", "#1f77b4", "#9467bd"]
     colors_pred = ["#d62728", "#ff7f0e", "#bcbd22"]
 
+    # Load residual stats lookup dictionary
+    stats_path = os.path.join(processed_dir, "residual_stats_by_meter.json")
+    residual_stats_lookup = {}
+    if os.path.exists(stats_path):
+        with open(stats_path, "r") as f_st:
+            residual_stats_lookup = json.load(f_st)
+
     for idx_m, meter_id in enumerate(example_meters):
         plt.subplot(len(example_meters), 1, idx_m + 1)
         meter_indices = [idx for idx, m in enumerate(test_meters) if m == meter_id]
         if meter_indices:
             idx_sample = meter_indices[len(meter_indices) // 2]
-            horizon_days_range = range(1, horizon_days + 1)
+            horizon_days_range = list(range(1, horizon_days + 1))
+            act_30 = inverse_trues[idx_sample]
+            pred_30 = inverse_preds[idx_sample]
+
+            df_anom = flag_prediction_anomalies(
+                meter_id=meter_id,
+                actual_values=act_30,
+                predicted_values=pred_30,
+                residual_stats_lookup=residual_stats_lookup,
+                threshold=2.5,
+                dates=[f"Day {d}" for d in horizon_days_range]
+            )
 
             plt.plot(
                 horizon_days_range, 
-                inverse_trues[idx_sample], 
+                act_30, 
                 label=f"Actual Load ({meter_id})", 
                 color=colors_actual[idx_m % 3], 
                 marker='o', 
@@ -484,19 +503,38 @@ def run_seasonal_forecasting():
             )
             plt.plot(
                 horizon_days_range, 
-                inverse_preds[idx_sample], 
+                pred_30, 
                 label=f"Predicted Load ({meter_id})", 
                 color=colors_pred[idx_m % 3], 
                 linestyle="--", 
                 marker='x', 
                 linewidth=2
             )
+
+            # Mark anomalous days on actual load line with distinct red markers
+            anom_rows = df_anom[df_anom["either_anomaly_flag"]]
+            if not anom_rows.empty:
+                anom_days = [int(str(d).replace("Day ", "")) for d in anom_rows["date"]]
+                anom_actuals = anom_rows["actual"].tolist()
+                plt.scatter(
+                    anom_days,
+                    anom_actuals,
+                    color="red",
+                    marker="*",
+                    s=160,
+                    zorder=6,
+                    label="Flagged Anomaly (⚠)"
+                )
+
             plt.title(f"Month-3 (30-Day) Forecast Trajectory: Smart Meter {meter_id}")
             plt.xlabel("Horizon Day (1-30)")
             plt.ylabel("Electricity Load (kWh)")
             plt.xticks(range(1, horizon_days + 1, 2))
             plt.legend()
             plt.grid(True, linestyle=":")
+
+            # Print prediction anomaly summary log for this meter
+            print_anomaly_summary(df_anom, meter_id)
 
     plt.tight_layout()
     plt.savefig(examples_plot_path, dpi=150)

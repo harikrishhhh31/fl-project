@@ -21,6 +21,7 @@ import matplotlib.dates as mdates
 
 from src.core.dataset import create_sequences, scale_features
 from src.core.model import LSTMForecaster
+from src.core.anomaly_inference import flag_prediction_anomalies, print_anomaly_summary
 
 def evaluate_week3():
     # 1. Parse command-line arguments
@@ -46,10 +47,11 @@ def evaluate_week3():
     train_split = float(config["train_split"])
     val_split = float(config["val_split"])
 
-    # 3. Load mapping and features data
+    # 3. Load mapping, features data, and residual stats lookup
     processed_dir = os.path.join("data", "processed")
     features_path = os.path.join(processed_dir, "features.parquet")
     mapping_path = os.path.join(processed_dir, "meter_id_mapping.json")
+    stats_path = os.path.join(processed_dir, "residual_stats_by_meter.json")
     
     if not os.path.exists(features_path):
         raise FileNotFoundError(f"Preprocessed features Parquet not found at: {features_path}")
@@ -58,6 +60,15 @@ def evaluate_week3():
         
     with open(mapping_path, "r") as f_map:
         meter_id_mapping = json.load(f_map)
+
+    residual_stats_lookup = {}
+    if os.path.exists(stats_path):
+        with open(stats_path, "r") as f_stat:
+            residual_stats_lookup = json.load(f_stat)
+    else:
+        print(f"Residual stats not found at {stats_path}. Running build_residual_stats to generate...")
+        from src.core.build_residual_stats import build_residual_stats
+        residual_stats_lookup = build_residual_stats()
         
     df_features = pd.read_parquet(features_path)
     df_features["Date"] = pd.to_datetime(df_features["Date"])
@@ -89,7 +100,12 @@ def evaluate_week3():
     scalers = joblib.load(scalers_path)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    num_meters = len(meter_id_mapping)
+    model_path = os.path.join("models", "core", "centralized_lstm.pt")
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"Model checkpoint not found at: {model_path}. Please run train.py first.")
+    
+    checkpoint = torch.load(model_path, map_location=device)
+    num_meters = checkpoint["meter_embedding.weight"].shape[0]
     num_continuous_features = 10 # t_kWh, day_of_week, month, is_weekend, day_of_year, 3 lags, 2 rollings
 
     model = LSTMForecaster(
@@ -99,12 +115,8 @@ def evaluate_week3():
         horizon=horizon,
         embedding_dim=8
     ).to(device)
-
-    model_path = os.path.join("models", "core", "centralized_lstm.pt")
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(f"Model checkpoint not found at: {model_path}. Please run train.py first.")
     
-    model.load_state_dict(torch.load(model_path, map_location=device))
+    model.load_state_dict(checkpoint)
     model.eval()
 
     # 5. Extract a 21-day window from the test set for this meter
@@ -147,7 +159,8 @@ def evaluate_week3():
     x_tensor = torch.tensor(input_scaled, dtype=torch.float32).unsqueeze(0).to(device)
     
     # Extract meter_idx integer lookup
-    meter_idx = meter_id_mapping[meter_id]
+    raw_meter_idx = meter_id_mapping.get(meter_id, 0)
+    meter_idx = raw_meter_idx if raw_meter_idx < num_meters else (raw_meter_idx % num_meters)
     m_idx_tensor = torch.tensor([meter_idx], dtype=torch.long).to(device)
 
     # 7. Predict using the model
@@ -157,17 +170,27 @@ def evaluate_week3():
     # 8. Inverse transform predictions and actuals
     actual_raw = ground_truth_df[target_col].values
     pred_raw = target_scaler.inverse_transform(pred_scaled.reshape(-1, 1)).flatten()
+    dates = ground_truth_df["Date"].tolist()
+
+    # Flag prediction-time anomalies
+    df_anomalies = flag_prediction_anomalies(
+        meter_id=meter_id,
+        actual_values=actual_raw,
+        predicted_values=pred_raw,
+        residual_stats_lookup=residual_stats_lookup,
+        threshold=2.5,
+        dates=dates
+    )
 
     # 9. Format table display and print columns
-    print("\n" + "=" * 90)
-    print(f" WEEK 3 FORECAST VS ACTUAL LOAD COMPARISON (METER: {meter_id}) ".center(90, "="))
+    print("\n" + "=" * 105)
+    print(f" WEEK 3 FORECAST VS ACTUAL LOAD COMPARISON (METER: {meter_id}) ".center(105, "="))
     print(
         f"{'Day':<5} | {'Date':<12} | {'Actual kWh':<14} | {'Predicted kWh':<16} | "
-        f"{'Abs Error (kWh)':<16} | {'Pct Error (%)':<12}"
+        f"{'Abs Error (kWh)':<16} | {'Pct Error (%)':<12} | {'Anomaly Flag':<15}"
     )
-    print("-" * 90)
+    print("-" * 105)
 
-    dates = ground_truth_df["Date"].tolist()
     abs_errors = []
     pct_errors = []
 
@@ -181,12 +204,23 @@ def evaluate_week3():
         abs_errors.append(abs_err)
         pct_errors.append(pct_err)
 
+        row_anom = df_anomalies.iloc[day_idx]
+        if row_anom["either_anomaly_flag"]:
+            if row_anom["is_residual_anomaly"] and row_anom["is_extreme_usage"]:
+                flag_str = "⚠ ANOMALY (Both)"
+            elif row_anom["is_residual_anomaly"]:
+                flag_str = "⚠ ANOMALY (Res)"
+            else:
+                flag_str = "⚠ ANOMALY (Ext)"
+        else:
+            flag_str = ""
+
         print(
             f"{day_idx+1:<5} | {date_str:<12} | {act:<14.4f} | {pred:<16.4f} | "
-            f"{abs_err:<16.4f} | {pct_err:<12.2f}%"
+            f"{abs_err:<16.4f} | {pct_err:<12.2f}% | {flag_str:<15}"
         )
         
-    print("=" * 90)
+    print("=" * 105)
 
     # 10. Print overall week 3 forecast metrics
     single_mae = np.mean(abs_errors)
@@ -197,7 +231,10 @@ def evaluate_week3():
     print(f"  MAE:  {single_mae:.4f} kWh")
     print(f"  RMSE: {single_rmse:.4f} kWh")
     print(f"  MAPE: {single_mape:.2f}%")
-    print("=" * 90 + "\n")
+    print("=" * 105)
+
+    # Print prediction anomaly summary log
+    print_anomaly_summary(df_anomalies, meter_id)
 
     # 11. Plot curves and save
     plt.figure(figsize=(10, 6))
@@ -211,6 +248,21 @@ def evaluate_week3():
         linewidth=2.5, 
         marker='x'
     )
+
+    # Mark anomalous days on actual load line with distinct red markers
+    anom_rows = df_anomalies[df_anomalies["either_anomaly_flag"]]
+    if not anom_rows.empty:
+        anom_dates = anom_rows["date"].tolist()
+        anom_actuals = anom_rows["actual"].tolist()
+        plt.scatter(
+            anom_dates,
+            anom_actuals,
+            color="red",
+            marker="*",
+            s=160,
+            zorder=6,
+            label="Flagged Anomaly (⚠)"
+        )
 
     # Format Date scale labels on X-axis
     plt.gca().xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
@@ -238,3 +290,4 @@ def evaluate_week3():
 
 if __name__ == "__main__":
     evaluate_week3()
+
